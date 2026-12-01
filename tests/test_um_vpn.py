@@ -332,7 +332,17 @@ class UmpassHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         server = self.server
-        if self.headers["Host"].partition(":")[0] != server.portal_host:
+        host = self.headers["Host"].partition(":")[0]
+        if host == server.duo_host:
+            server.duo_hits += 1
+            if server.duo_hits >= 2:
+                server.signed_in = True
+                self.redirect(server.portal_host, "/")
+            else:
+                self.send(
+                    "<!doctype html><title>Duo</title><p>Approve Push</p>"
+                )
+        elif host != server.portal_host:
             server.form_served.set()
             self.send(SIGN_IN_PAGE.replace("ERROR", server.error_on_load))
         elif server.signed_in:
@@ -347,8 +357,11 @@ class UmpassHandler(http.server.BaseHTTPRequestHandler):
         fields = urllib.parse.parse_qs(body.decode())
         server.posts.append({name: value[0] for name, value in fields.items()})
         if server.posts[-1] == server.account:
-            server.signed_in = True
-            self.redirect(server.portal_host, "/")
+            if server.require_duo_once:
+                self.redirect(server.duo_host, "/frame/prompt")
+            else:
+                server.signed_in = True
+                self.redirect(server.portal_host, "/")
         else:
             error = "Incorrect user ID or password."
             self.send(SIGN_IN_PAGE.replace("ERROR", error))
@@ -383,6 +396,7 @@ def umpass():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UmpassHandler)
     server.portal_host = "sslvpn.um.localhost"
     server.sign_in_host = "websso1.um.localhost"
+    server.duo_host = "duo.other.localhost"
     # What a form or a shell could mangle, and a letter beyond ASCII.
     server.password = f"p a$s'\"\\wörd {secrets.token_hex(4)}"
     server.account = {
@@ -391,6 +405,8 @@ def umpass():
     }
     server.dsid = secrets.token_hex(16)
     server.signed_in = False
+    server.require_duo_once = False
+    server.duo_hits = 0
     server.error_on_load = ""
     server.posts = []
     server.form_served = threading.Event()
@@ -722,7 +738,8 @@ if "modify" in args:
 if "IP4.ADDRESS" in args:
     reply("192.0.2.10/32 | 10.0.0.1/8\\n" if state["active"] else "")
 if "IP4.DNS" in args:
-    reply("127.0.0.1 | 127.0.0.2\\n" if state["active"] else "")
+    dns = state.get("dns", False)
+    reply("127.0.0.1 | 127.0.0.2\\n" if state["active"] and dns else "")
 if "connection.id" in args:
     reply("University of Macau\\n") if state["exists"] else reply(*missing)
 reply("", "fake nmcli: unexpected call\\n", 2)
@@ -969,7 +986,7 @@ def finishes(target, timeout=30):
 def test_the_keepalive_queries_the_tunnel_dns_until_the_tunnel_is_down(
     nm, monkeypatch
 ):
-    nm.set(exists=True, active=True)
+    nm.set(exists=True, active=True, dns=True)
     monkeypatch.setattr(um_vpn, "KEEPALIVE_INTERVAL", 0)
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", 0))
@@ -1005,3 +1022,108 @@ def test_the_keepalive_runs_this_file_in_a_process_of_its_own(nm):
     # The fake tunnel is down, so it asks NetworkManager once and exits.
     assert child.wait(timeout=30) == 0
     assert nm.called("--active")
+
+
+# --- opt-in proxy, trusted portal, headless escalation & status RTT ---------
+
+
+def test_opt_in_proxy_pairs_proxy_server_and_bypass_list(monkeypatch):
+    monkeypatch.setenv("UM_VPN_PROXY", "socks5h://127.0.0.1:1080")
+    assert um_vpn.proxy_args("https://sslvpn.um.edu.mo") == [
+        "--proxy-server=socks5://127.0.0.1:1080",
+        "--proxy-bypass-list=sslvpn.um.edu.mo;*.um.edu.mo",
+    ]
+    for bad in (
+        "http://user:pw@127.0.0.1:1080",
+        "http://127.0.0.1:1080\nfoo",
+        "ftp://127.0.0.1:1080",
+        "http://127.0.0.1",
+    ):
+        monkeypatch.setenv("UM_VPN_PROXY", bad)
+        with pytest.raises(um_vpn.Error):
+            um_vpn.proxy_args("https://sslvpn.um.edu.mo")
+
+
+def test_untrusted_portal_override_skips_stored_sign_in(
+    nm, login, keyring, monkeypatch
+):
+    keyring.store(username="s1234567", password="stored-password")
+    monkeypatch.setenv("UM_VPN_PORTAL_URL", "https://vpn.other.example")
+    assert um_vpn.main(["on"]) == 0
+    assert login == [("https://vpn.other.example", None)]
+    assert keyring.calls == []
+
+
+def test_status_reports_verified_rtt_and_stalled_tunnel(
+    nm, monkeypatch, capsys
+):
+    nm.set(exists=True, active=True, dns=True)
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    monkeypatch.setattr(um_vpn, "DNS_PORT", server.getsockname()[1])
+    monkeypatch.setattr(um_vpn, "PROBE_TIMEOUT", 0.4)
+
+    def reply_valid():
+        query, client = server.recvfrom(512)
+        reply = bytearray(query)
+        reply[2] |= 0x80  # QR=1 response bit
+        server.sendto(bytes(reply), client)
+
+    t = threading.Thread(target=reply_valid, daemon=True)
+    t.start()
+    assert um_vpn.main(["status"]) == 0
+    t.join(timeout=5)
+    out = capsys.readouterr().out
+    assert "um-vpn: connected, 192.0.2.10/32 (" in out
+    assert "ms)" in out
+
+    # A spoofed TXID or QR=0 echo must be rejected and reported as stalled.
+    def reply_bad():
+        for _ in range(2):
+            try:
+                server.settimeout(0.5)
+                query, client = server.recvfrom(512)
+            except OSError:
+                return
+            bad = bytearray(query)
+            bad[0] ^= 0xFF
+            bad[2] |= 0x80
+            server.sendto(bytes(bad), client)
+
+    t_bad = threading.Thread(target=reply_bad, daemon=True)
+    t_bad.start()
+    assert um_vpn.main(["status"]) == 0
+    t_bad.join(timeout=5)
+    server.close()
+    assert "um-vpn: stalled, 192.0.2.10/32" in capsys.readouterr().out
+
+
+def test_saved_profile_tries_headless_then_escalates_on_duo(
+    umpass, headless_chrome, tmp_path, monkeypatch
+):
+    umpass.require_duo_once = True
+    monkeypatch.setattr(um_vpn, "HEADLESS_MFA_GRACE", 0.4)
+    profile = tmp_path / "profile"
+    (profile / "Default").mkdir(parents=True)
+    (profile / "Default" / "Cookies").write_bytes(b"remembered")
+    log = tmp_path / "argv.log"
+    recorder = tmp_path / "chrome-recorder"
+    recorder.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
+        f'exec {shlex.quote(headless_chrome)} "$@"\n'
+    )
+    recorder.chmod(0o755)
+    dsid = um_vpn.browser_login(
+        str(recorder),
+        profile,
+        umpass.url,
+        30,
+        ("s1234567", umpass.password),
+    )
+    assert dsid == umpass.dsid
+    lines = log.read_text().splitlines()
+    assert len(lines) == 2
+    assert "--headless=new" in lines[0]
+    assert f"--app={umpass.url}" in lines[1]
+    assert chrome_left_running(tmp_path) == []

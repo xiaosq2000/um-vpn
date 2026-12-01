@@ -1,6 +1,6 @@
 [project]
 name = "um-vpn"
-version = "2.0.0"
+version = "2.1.0"
 description = "University of Macau SSL VPN on Linux: browser login, NetworkManager tunnel"
 readme = "README.md"
 license = "MIT"

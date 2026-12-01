@@ -2,6 +2,27 @@
 
 Why um-vpn is built the way it is, and what was tried instead. Newest first.
 
+## 2026-12: headless fast-path, opt-in Duo proxy, and verified status RTT
+
+Checked on 2026-12-01:
+
+- **Silent headless sign-in when a profile already exists:** Once Chrome has
+  saved Duo's remembered-device cookies in the profile (`Default/Cookies`) and
+  credentials are stored in the keyring, `um-vpn on` tries `--headless=new`
+  first and opens a compact `--app=` window only if Duo displays a loaded
+  interactive prompt or ADFS reports an error. Stored credentials are loaded
+  only for portals under `um.edu.mo`, never for an untrusted
+  `UM_VPN_PORTAL_URL`.
+- **Opt-in `UM_VPN_PROXY`:** Direct login (`--no-proxy-server`) stays the
+  default because the tunnel connects directly. When `UM_VPN_PROXY` is set,
+  Chrome gets `--proxy-server` paired with `--proxy-bypass-list` covering the
+  portal and `*.um.edu.mo` (`socks5h://` is normalized to `socks5://` for
+  Chromium) so Duo can traverse a proxy while portal and ADFS stay direct.
+- **Verified DNS RTT in `status`:** `um-vpn status` sends a DNS query with a
+  random transaction ID to the tunnel's pushed DNS servers and requires a
+  matching `QR=1` response within a shared 1.5 s budget, reporting either live
+  RTT or `stalled`. Default `disable_udp=yes` remains for zero-sudo users.
+
 ## 2026-09: pixi manages the project
 
 pixi replaces uv for development, and `pixi global install --git` installs
