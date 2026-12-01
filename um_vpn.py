@@ -41,7 +41,11 @@ BROWSERS = (
     "chromium-browser",
 )
 LOGIN_TIMEOUT = 300  # seconds to get through UMPASS and Duo
+HEADLESS_TIMEOUT = 25  # seconds for a silent remembered-device attempt
+HEADLESS_MFA_GRACE = 2.5  # seconds on a loaded MFA page before GUI popup
 PAGE_TIMEOUT = 5  # seconds; a tab that is closing may never answer
+POLL_INTERVAL = 0.3  # seconds between DevTools login polls
+PROBE_TIMEOUT = 1.5  # shared seconds budget for status DNS RTT probes
 KEEPALIVE_INTERVAL = 60  # seconds; an idle tunnel dies at about 300
 DNS_PORT = 53
 # The login keyring items that hold the UMPASS sign-in, one per field, so
@@ -76,6 +80,68 @@ def portal_url():
     if parts.scheme != "https" or not parts.hostname or not url.isprintable():
         raise Error(f"UM_VPN_PORTAL_URL is not an https:// URL: {url!r}")
     return url
+
+
+def trusted_portal(url):
+    """True when url belongs to the default portal's trusted login domain."""
+    parts = urllib.parse.urlsplit(url)
+    default_host = urllib.parse.urlsplit(DEFAULT_PORTAL).hostname or ""
+    expected = login_domain(default_host)
+    return (
+        parts.scheme == "https"
+        and expected is not None
+        and login_domain(parts.hostname or "") == expected
+    )
+
+
+def normalize_proxy_url(raw):
+    """Validate and normalize an opt-in UM_VPN_PROXY value for Chromium.
+
+    Chromium rejects socks5h:// (its socks5:// already resolves DNS remotely).
+    Credentials and whitespace/control characters are refused so nothing
+    sensitive or malformed reaches Chrome's argv.
+    """
+    value = raw.strip()
+    if (
+        not value
+        or not value.isprintable()
+        or any(ch.isspace() or ch in "@;" for ch in value)
+    ):
+        raise Error(f"UM_VPN_PROXY is invalid: {raw!r}")
+    parts = urllib.parse.urlsplit(value)
+    scheme = parts.scheme.lower()
+    if scheme == "socks5h":
+        scheme = "socks5"
+    if scheme not in ("http", "https", "socks5"):
+        raise Error(f"UM_VPN_PROXY scheme must be http/https/socks5: {raw!r}")
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if (
+        not parts.hostname
+        or not port
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise Error(f"UM_VPN_PROXY must be scheme://host:port: {raw!r}")
+    host = parts.hostname.lower()
+    if ":" in host:
+        return f"{scheme}://[{host}]:{port}"
+    return f"{scheme}://{host}:{port}"
+
+
+def proxy_args(url):
+    """Chrome proxy flags: direct by default, or opt-in split proxy for Duo."""
+    raw = os.environ.get("UM_VPN_PROXY", "").strip()
+    if not raw:
+        return ["--no-proxy-server"]
+    proxy = normalize_proxy_url(raw)
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    domain = login_domain(host)
+    bypass = f"{host};*.{domain}" if domain else host
+    return [f"--proxy-server={proxy}", f"--proxy-bypass-list={bypass}"]
 
 
 def profile_dir():
@@ -211,7 +277,7 @@ class DevTools:
         os.close(self.from_chrome)
 
 
-def launch_chrome(browser, profile, url):
+def launch_chrome(browser, profile, url, headless=False, app_window=False):
     """Start Chrome on the portal, with its DevTools pipe on fds 3 and 4."""
     profile.mkdir(mode=0o700, parents=True, exist_ok=True)
     commands_r, commands_w = os.pipe()
@@ -225,20 +291,24 @@ def launch_chrome(browser, profile, url):
         os.dup2(high_r, 3)
         os.dup2(high_w, 4)
 
+    cmd = [
+        browser,
+        f"--user-data-dir={profile}",
+        "--remote-debugging-pipe",
+        "--no-first-run",
+        "--no-default-browser-check",
+        *proxy_args(url),
+    ]
+    if headless:
+        cmd.extend(["--headless=new", url])
+    elif app_window:
+        cmd.append(f"--app={url}")
+    else:
+        cmd.extend(["--new-window", url])
+
     try:
         chrome = subprocess.Popen(
-            [
-                browser,
-                f"--user-data-dir={profile}",
-                "--remote-debugging-pipe",
-                "--no-first-run",
-                "--no-default-browser-check",
-                # The tunnel dials the gateway directly, so the login does
-                # too, whatever the desktop's proxy setting says.
-                "--no-proxy-server",
-                "--new-window",
-                url,
-            ],
+            cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -414,6 +484,60 @@ def call_in_page(devtools, tab, function, *args):
     return reply.get("result", {}).get("value")
 
 
+# Read-only check for loaded external MFA pages (no arguments, no secrets).
+OBSERVE_MFA_PAGE = """\
+function () {
+    "use strict";
+    const body = document.body;
+    const text = !!(body && body.innerText && body.innerText.trim().length);
+    return [document.readyState, text];
+}
+"""
+
+
+def observe_external_targets(devtools, portal_host, allowed_domain):
+    """Classify non-portal/non-ADFS tabs: error, mfa_ready, loading, none."""
+    try:
+        targets = devtools.call("Target.getTargets", timeout=PAGE_TIMEOUT).get(
+            "targetInfos", []
+        )
+    except Error:
+        return "none"
+    saw_loading = False
+    for target in targets:
+        if target.get("type") != "page":
+            continue
+        raw_url = target.get("url", "")
+        if raw_url.startswith("chrome-error://"):
+            return "error"
+        parts = urllib.parse.urlsplit(raw_url)
+        host = (parts.hostname or "").lower()
+        if parts.scheme not in ("http", "https") or not host:
+            continue
+        if host == portal_host or (
+            allowed_domain and host_in_domain(host, allowed_domain)
+        ):
+            continue
+        try:
+            answer = call_in_page(
+                devtools, target["targetId"], OBSERVE_MFA_PAGE
+            )
+        except Error:
+            answer = None
+        if isinstance(answer, list) and len(answer) >= 2:
+            if answer[0] == "complete" and answer[1]:
+                return "mfa_ready"
+        saw_loading = True
+    return "loading" if saw_loading else "none"
+
+
+def has_saved_profile(profile):
+    """True once Chrome has persisted cookies (e.g. Duo remembered device)."""
+    return (profile / "Default" / "Cookies").is_file() or (
+        profile / "Cookies"
+    ).is_file()
+
+
 class SignIn:
     """Types the stored UMPASS ID and password into ADFS's form, once.
 
@@ -432,6 +556,7 @@ class SignIn:
         self.password = password
         self.watching = None  # (tab, page) once the password has gone out
         self.done = self.domain is None
+        self.outcome = None  # "error", "refused", "fill_failed", or None
 
     def step(self):
         """Take one more look at the tabs; called at every poll."""
@@ -480,6 +605,7 @@ class SignIn:
         for tab, host in tabs.items():
             state, page = self.ask(tab, host)
             if state == "error":
+                self.outcome = "error"
                 self.stop(
                     "The sign-in page already shows an error; sign in by hand."
                 )
@@ -499,6 +625,7 @@ class SignIn:
             # The call failed, but the form may have gone all the same.
             self.watching = (tab, page)
         else:
+            self.outcome = "fill_failed"
             self.stop("Could not fill in the sign-in; sign in by hand.")
 
     def watch(self, tabs):
@@ -519,6 +646,7 @@ class SignIn:
             self.stop()  # Duo, or on to the portal: past the password
 
     def refused(self):
+        self.outcome = "refused"
         keyring_clear()
         self.stop(
             "UMPASS did not accept the stored ID and password, so um-vpn "
@@ -532,23 +660,52 @@ class SignIn:
         self.done = True
 
 
-def browser_login(browser, profile, url, timeout=LOGIN_TIMEOUT, sign_in=None):
-    """Open the portal in Chrome and return the DSID once the user is in.
-
-    sign_in, a stored (ID, password), goes into the UMPASS form.
-    """
-    domain = urllib.parse.urlsplit(url).hostname
-    chrome, devtools = launch_chrome(browser, profile, url)
+def _browser_attempt(
+    browser,
+    profile,
+    url,
+    timeout,
+    sign_in=None,
+    *,
+    headless=False,
+    app_window=False,
+):
+    domain = (urllib.parse.urlsplit(url).hostname or "").lower()
+    allowed = login_domain(domain)
+    chrome, devtools = launch_chrome(
+        browser, profile, url, headless=headless, app_window=app_window
+    )
     form = SignIn(devtools, url, *sign_in) if sign_in else None
+    mfa_ready_since = None
     try:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             dsid = find_dsid(devtools, domain)
             if dsid:
-                return dsid
+                return ("dsid", dsid)
             if form:
                 form.step()
-            time.sleep(1)
+                if headless and form.outcome in (
+                    "error",
+                    "refused",
+                    "fill_failed",
+                ):
+                    return ("escalate", False, form.outcome)
+            if headless:
+                ext = observe_external_targets(devtools, domain, allowed)
+                if ext == "error":
+                    return ("escalate", False, "network error")
+                if ext == "mfa_ready":
+                    now = time.monotonic()
+                    if mfa_ready_since is None:
+                        mfa_ready_since = now
+                    elif now - mfa_ready_since >= HEADLESS_MFA_GRACE:
+                        return ("escalate", True, "Duo approval required")
+                else:
+                    mfa_ready_since = None
+            time.sleep(POLL_INTERVAL)
+        if headless:
+            return ("escalate", True, "headless sign-in timed out")
         raise Error(f"no session from {domain} after {timeout}s; gave up")
     except BrowserClosed:
         if profile_in_use(profile, chrome.pid):
@@ -559,6 +716,45 @@ def browser_login(browser, profile, url, timeout=LOGIN_TIMEOUT, sign_in=None):
         raise Error("the login window closed before you were in") from None
     finally:
         close_chrome(chrome, devtools)
+
+
+def browser_login(browser, profile, url, timeout=LOGIN_TIMEOUT, sign_in=None):
+    """Open the portal in Chrome and return the DSID once the user is in.
+
+    sign_in, a stored (ID, password), goes into the UMPASS form. When both a
+    stored sign-in and an existing login profile are present, tries a silent
+    headless pass first and opens a compact --app window only if interactive
+    approval or manual sign-in is needed.
+    """
+    app_window = False
+    if sign_in and has_saved_profile(profile) and not profile_in_use(profile):
+        kind, payload, *rest = _browser_attempt(
+            browser,
+            profile,
+            url,
+            min(timeout, HEADLESS_TIMEOUT),
+            sign_in=sign_in,
+            headless=True,
+        )
+        if kind == "dsid":
+            return payload
+        keep_sign_in = bool(payload)
+        reason = rest[0] if rest else "interactive sign-in required"
+        note(f"{reason}; opening login window.")
+        if not keep_sign_in:
+            sign_in = None
+        app_window = True
+
+    kind, dsid = _browser_attempt(
+        browser,
+        profile,
+        url,
+        timeout,
+        sign_in=sign_in,
+        headless=False,
+        app_window=app_window,
+    )
+    return dsid
 
 
 # --- NetworkManager --------------------------------------------------------
@@ -707,13 +903,71 @@ def tunnel_dns():
     return show.stdout.replace("|", " ").split()
 
 
-def dns_query(name):
+def dns_query(name, txid=None):
     """A DNS query for name's address, as it goes on the wire."""
-    header = os.urandom(2) + struct.pack(">HHHHH", 0x0100, 1, 0, 0, 0)
+    if txid is None:
+        txid = os.urandom(2)
+    header = txid + struct.pack(">HHHHH", 0x0100, 1, 0, 0, 0)
     labels = b"".join(
         bytes([len(label)]) + label for label in name.encode().split(b".")
     )
     return header + labels + b"\0" + struct.pack(">HH", 1, 1)
+
+
+def probe_dns(server, name, timeout=PROBE_TIMEOUT):
+    """Query server for name and verify QR=1 and TXID; return RTT in ms."""
+    try:
+        family = (
+            socket.AF_INET6
+            if ipaddress.ip_address(server).version == 6
+            else socket.AF_INET
+        )
+    except ValueError:
+        return None
+    txid = os.urandom(2)
+    query = dns_query(name, txid)
+    target = (server, DNS_PORT)
+    started = time.monotonic()
+    deadline = started + timeout
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.settimeout(timeout)
+            sock.sendto(query, target)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(remaining)
+                reply, src = sock.recvfrom(512)
+                if (
+                    src[:2] == target
+                    and len(reply) >= 12
+                    and reply[:2] == txid
+                    and (reply[2] & 0x80) != 0
+                ):
+                    return int((time.monotonic() - started) * 1000)
+        except OSError:
+            return None
+
+
+def probe_tunnel(url, timeout=PROBE_TIMEOUT):
+    """Verify tunnel DNS health within one shared timeout budget.
+
+    Returns ("ok", rtt_ms), ("stalled", None), or ("no-dns", None).
+    """
+    servers = tunnel_dns()
+    if not servers:
+        return ("no-dns", None)
+    name = urllib.parse.urlsplit(url).hostname or ""
+    deadline = time.monotonic() + timeout
+    for server in servers:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        rtt = probe_dns(server, name, timeout=remaining)
+        if rtt is not None:
+            return ("ok", rtt)
+    return ("stalled", None)
 
 
 def poke_tunnel(server, name):
@@ -767,7 +1021,13 @@ def cmd_status():
     # come back joined by " | ".
     show = nmcli("-g", "IP4.ADDRESS", "connection", "show", CONNECTION)
     address = show.stdout.split("|")[0].strip()
-    print(f"um-vpn: connected, {address}" if address else "um-vpn: connected")
+    kind, rtt = probe_tunnel(portal_url())
+    if kind == "stalled":
+        label = f"stalled, {address}" if address else "stalled"
+        print(f"um-vpn: {label} (no reply from tunnel DNS)")
+        return
+    base = f"um-vpn: connected, {address}" if address else "um-vpn: connected"
+    print(f"{base} ({rtt} ms)" if kind == "ok" else base)
 
 
 def cmd_on():
@@ -781,18 +1041,21 @@ def cmd_on():
         disable_esp()
     else:
         create_connection(url)
-    sign_in = stored_sign_in()
-    if sign_in:
+    sign_in = stored_sign_in() if trusted_portal(url) else None
+    if sign_in and has_saved_profile(profile_dir()):
+        note("Signing in silently with stored UMPASS credentials...")
+    elif sign_in:
         note(
             "Opening the portal in Chrome: um-vpn fills in your UMPASS "
             "sign-in; approve Duo if it asks."
         )
+        note("The window closes by itself once you are in.")
     else:
         note(
             "Opening the portal in Chrome: sign in with UMPASS and approve "
             "Duo."
         )
-    note("The window closes by itself once you are in.")
+        note("The window closes by itself once you are in.")
     dsid = browser_login(browser, profile_dir(), url, sign_in=sign_in)
     connect(dsid, url)
     start_keepalive()
@@ -891,7 +1154,8 @@ def main(argv=None):
         usage="%(prog)s [-h] command",
         description="Connect to the University of Macau SSL VPN.",
         epilog="Environment: UM_VPN_PORTAL_URL (default "
-        f"{DEFAULT_PORTAL}), UM_VPN_BROWSER (a Chrome or Chromium to use).",
+        f"{DEFAULT_PORTAL}), UM_VPN_BROWSER (a Chrome or Chromium to use), "
+        "UM_VPN_PROXY (optional proxy for Duo while keeping portal direct).",
     )
     commands = parser.add_subparsers(dest="command", metavar="command")
     commands.add_parser("on", help="sign in through Chrome and connect")

@@ -58,10 +58,10 @@ pixi global install --git https://github.com/xiaosq2000/um-vpn
 
 Run `um-vpn remember` once. It asks for your UMPASS ID and password and stores
 them in the login keyring, which your desktop session unlocks. Each `um-vpn on`
-then opens Chrome on the portal and submits the sign-in for you. You approve Duo
-if it asks, and the window closes once you are in. Without a stored sign-in, you
-type it on every connect, because UM's sign-in page does not offer "Keep me
-signed in".
+then fills in the sign-in for you—running silently in headless Chrome once a
+saved login profile exists, and opening a compact window only when Duo asks for
+approval. Without a stored sign-in, you type it on every connect, because UM's
+sign-in page does not offer "Keep me signed in".
 
 - If Duo offers to remember the device, accept, and later connects skip Duo
   until that expires.
@@ -80,12 +80,13 @@ down.
 
 ## Configuration
 
-Nothing needs setting for UM. Two environment variables change the defaults:
+Nothing needs setting for UM. Three environment variables change the defaults:
 
-| Variable            | Default                          | Purpose                          |
-| ------------------- | -------------------------------- | -------------------------------- |
-| `UM_VPN_PORTAL_URL` | `https://sslvpn.um.edu.mo`       | Use another Pulse/Ivanti portal  |
-| `UM_VPN_BROWSER`    | the first Chrome found on `PATH` | Sign in with a different browser |
+| Variable            | Default                          | Purpose                                                              |
+| ------------------- | -------------------------------- | -------------------------------------------------------------------- |
+| `UM_VPN_PORTAL_URL` | `https://sslvpn.um.edu.mo`       | Use another Pulse/Ivanti portal                                      |
+| `UM_VPN_BROWSER`    | the first Chrome found on `PATH` | Sign in with a different browser                                     |
+| `UM_VPN_PROXY`      | unset (direct login)             | Proxy for Duo (`http://` or `socks5://`) while keeping portal direct |
 
 ## Troubleshooting
 

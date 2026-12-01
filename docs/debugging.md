@@ -65,8 +65,11 @@ journalctl -b --no-pager -u NetworkManager | grep connection-deactivate
 
 ## Is traffic crossing the tunnel?
 
-A tunnel can be up in NetworkManager and still pass nothing. Before um-vpn
-turned ESP off, this happened about five minutes into every session, and
+`um-vpn status` sends a live DNS query through the tunnel and verifies the
+response transaction ID, printing either the measured RTT
+(`connected, … (12 ms)`) or `stalled, … (no reply from tunnel DNS)`. A tunnel
+can be up in NetworkManager and still pass nothing. Before um-vpn turned ESP
+off, this happened about five minutes into every session, and
 [decisions.md](decisions.md) explains why. Signs of a dead tunnel:
 
 - openconnect's TLS socket is retransmitting. Take the gateway's address from
