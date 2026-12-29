@@ -345,6 +345,11 @@ class UmpassHandler(http.server.BaseHTTPRequestHandler):
         elif host != server.portal_host:
             server.form_served.set()
             self.send(SIGN_IN_PAGE.replace("ERROR", server.error_on_load))
+        elif server.redirect_path is not None:
+            if self.path == server.redirect_path:
+                self.send("<!doctype html><title>UM SSL VPN</title>")
+            else:
+                self.redirect(server.portal_host, server.redirect_path)
         elif server.signed_in:
             cookie = f"DSID={server.dsid}; Path=/; HttpOnly"
             self.send("<!doctype html><title>portal</title>", cookie)
@@ -408,6 +413,7 @@ def umpass():
     server.require_duo_once = False
     server.duo_hits = 0
     server.error_on_load = ""
+    server.redirect_path = None
     server.posts = []
     server.form_served = threading.Event()
     server.url = f"http://{server.portal_host}:{server.server_port}/"
@@ -667,7 +673,14 @@ def test_a_tab_that_leaves_for_duo_is_past_the_password(monkeypatch, keyring):
 
 
 @pytest.mark.parametrize(
-    "url", ["http://sslvpn.um.edu.mo", "https://", "https://a.b\nX:y"]
+    "url",
+    [
+        "http://sslvpn.um.edu.mo",
+        "https://",
+        "https://a.b\nX:y",
+        "https://sslvpn.um.edu.mo:99999",
+        "https://sslvpn.um.edu.mo:abc",
+    ],
 )
 def test_portal_url_must_be_one_line_of_https(monkeypatch, url):
     monkeypatch.setenv("UM_VPN_PORTAL_URL", url)
@@ -1126,4 +1139,92 @@ def test_saved_profile_tries_headless_then_escalates_on_duo(
     assert len(lines) == 2
     assert "--headless=new" in lines[0]
     assert f"--app={umpass.url}" in lines[1]
+    assert chrome_left_running(tmp_path) == []
+
+
+def test_portal_url_rejection_and_safe_location_helpers():
+    portal = "https://sslvpn.um.edu.mo/"
+
+    def tab(url):
+        return [{"type": "page", "url": url}]
+
+    assert "max-sessions" in um_vpn.detect_portal_rejection(
+        tab(
+            "https://sslvpn.um.edu.mo/dana-na/auth/url_default/"
+            "welcome.cgi?p=max%2Dsessions"
+        ),
+        portal,
+    )
+    assert "license-limit" in um_vpn.detect_portal_rejection(
+        tab(
+            "https://sslvpn.um.edu.mo:443/dana-na/auth/"
+            "welcome.cgi?x=1&p=license%2Dlimit#top"
+        ),
+        portal,
+    )
+    for ignored in (
+        "https://sslvpn.um.edu.mo/dana-na/auth/welcome.cgi?p=user%2Dconfirm",
+        "https://sslvpn.um.edu.mo/dana-na/auth/welcome.cgi?p=failed",
+        (
+            "https://sslvpn.um.edu.mo:8443/dana-na/auth/"
+            "welcome.cgi?p=max%2Dsessions"
+        ),
+        "https://sslvpn.um.edu.mo/dana/user/index.cgi?p=max%2Dsessions",
+    ):
+        assert um_vpn.detect_portal_rejection(tab(ignored), portal) is None
+
+    competing = [
+        {
+            "type": "page",
+            "url": (
+                "https://sslvpn.um.edu.mo/dana-na/auth/"
+                "welcome.cgi?p=max%2Dsessions"
+            ),
+        },
+        {
+            "type": "page",
+            "url": "https://websso1.um.edu.mo/adfs/ls/?SAMLRequest=secret",
+        },
+    ]
+    assert um_vpn.detect_portal_rejection(competing, portal) is None
+    assert um_vpn.detect_portal_rejection(
+        [{"type": "page", "url": "about:blank"}, competing[0]], portal
+    )
+    assert (
+        um_vpn.safe_page_location(
+            tab("https://websso1.um.edu.mo/adfs/ls/?SAMLRequest=secret#frag")
+        )
+        == "websso1.um.edu.mo/adfs/ls/"
+    )
+
+
+def test_portal_max_sessions_fails_fast_without_gui_or_clearing_keyring(
+    umpass, headless_chrome, tmp_path, keyring
+):
+    umpass.redirect_path = (
+        "/dana-na/auth/url_default/welcome.cgi?p=max%2Dsessions"
+    )
+    keyring.store(username="s1234567", password=umpass.password)
+    profile = tmp_path / "profile"
+    (profile / "Default").mkdir(parents=True)
+    (profile / "Default" / "Cookies").write_bytes(b"remembered")
+    log = tmp_path / "argv.log"
+    recorder = tmp_path / "chrome-recorder"
+    recorder.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" >> {shlex.quote(str(log))}\n'
+        f'exec {shlex.quote(headless_chrome)} "$@"\n'
+    )
+    recorder.chmod(0o755)
+    with pytest.raises(um_vpn.Error, match="max-sessions"):
+        um_vpn.browser_login(
+            str(recorder),
+            profile,
+            umpass.url,
+            20,
+            ("s1234567", umpass.password),
+        )
+    assert "--app=" not in log.read_text()
+    assert umpass.posts == []
+    assert keyring.fields  # stored sign-in was never refused
     assert chrome_left_running(tmp_path) == []

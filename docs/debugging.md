@@ -31,6 +31,24 @@ them, and whether it still hides "Keep me signed in" (`kmsiArea`):
 curl -sL https://sslvpn.um.edu.mo/ | grep -oE 'id="(loginForm|userNameInput|passwordInput|submitButton|errorText|kmsiArea)"( style="[^"]*")?'
 ```
 
+## Did the portal reject login?
+
+If `um-vpn on` fails right away with `sslvpn.um.edu.mo rejected login (...)`,
+the Ivanti gateway redirected to a capacity-limit page (such as `max-sessions`,
+when the authentication realm reaches its concurrent user limit) instead of
+sending the browser to ADFS.
+
+Inspect the GET redirect chain without signing in:
+
+```bash
+curl -sSL -D - -o /dev/null https://sslvpn.um.edu.mo/ | grep -i '^location:'
+```
+
+A healthy gateway redirects from `welcome.cgi` to `login.cgi` and on to
+`https://websso1.um.edu.mo/adfs/ls/`. A redirect back to
+`welcome.cgi?p=max%2Dsessions` is a server-side limit; retry later or contact
+ICTO.
+
 ## Did it connect?
 
 `um-vpn status` shows whether NetworkManager has the tunnel up. When `um-vpn on`
