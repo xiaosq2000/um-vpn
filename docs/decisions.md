@@ -2,6 +2,21 @@
 
 Why um-vpn is built the way it is, and what was tried instead. Newest first.
 
+## 2026-12: opt-in `--wait` retry for `max-sessions`
+
+Checked on 2026-12-29:
+
+- **Reuse the running Chrome via CDP `Page.navigate`:** `um-vpn on --wait`
+  retries only Ivanti's `max-sessions` redirect every 5–7 s (5 s base plus up to
+  2 s jitter) inside the existing browser instead of restarting Chrome or adding
+  an HTTP client dependency. Recording the main frame's `loaderId` before
+  `Page.navigate` prevents re-triggering on the previous document while the 302
+  chain is still in flight.
+- **Stop retrying once SSO begins:** As soon as any tab leaves the portal host
+  (ADFS/Duo) or credentials are submitted, `--wait` never retries a later
+  `max-sessions` bounce, avoiding duplicate password submissions or Duo pushes.
+  Non-transient rejections (`max-user-sessions`, `license-limit`) fail at once.
+
 ## 2026-12: headless fast-path, opt-in Duo proxy, and verified status RTT
 
 Checked on 2026-12-01:
