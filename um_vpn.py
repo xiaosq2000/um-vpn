@@ -73,11 +73,30 @@ def first_line(text):
 # --- configuration ---------------------------------------------------------
 
 
+def effective_port(parts):
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is not None:
+        return port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
 def portal_url():
     url = os.environ.get("UM_VPN_PORTAL_URL") or DEFAULT_PORTAL
     parts = urllib.parse.urlsplit(url)
     # The URL is also written into NetworkManager's secrets, one per line.
-    if parts.scheme != "https" or not parts.hostname or not url.isprintable():
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or effective_port(parts) is None
+        or not url.isprintable()
+    ):
         raise Error(f"UM_VPN_PORTAL_URL is not an https:// URL: {url!r}")
     return url
 
@@ -484,6 +503,72 @@ def call_in_page(devtools, tab, function, *args):
     return reply.get("result", {}).get("value")
 
 
+PORTAL_CAPACITY_ERRORS = {
+    "max-sessions": "gateway concurrent session limit reached",
+    "max-user-sessions": "account concurrent session limit reached",
+    "license-limit": "gateway license limit reached",
+}
+
+
+def ivanti_blocking_url_error(raw_url, portal_url_str):
+    """Static error for known Ivanti capacity redirects under /dana-na/."""
+    portal = urllib.parse.urlsplit(portal_url_str)
+    tab = urllib.parse.urlsplit(raw_url)
+    portal_host = (portal.hostname or "").lower()
+    tab_host = (tab.hostname or "").lower()
+    portal_port = effective_port(portal)
+    if (
+        not portal_host
+        or portal_port is None
+        or tab.scheme != portal.scheme
+        or tab_host != portal_host
+        or effective_port(tab) != portal_port
+        or not tab.path.startswith("/dana-na/")
+    ):
+        return None
+    for value in urllib.parse.parse_qs(tab.query).get("p", ()):
+        code = value.strip().lower()
+        if code in PORTAL_CAPACITY_ERRORS:
+            return (
+                f"{portal_host} rejected login ({code}): "
+                f"{PORTAL_CAPACITY_ERRORS[code]}"
+            )
+    return None
+
+
+def detect_portal_rejection(targets, portal_url_str):
+    """Return a capacity error only when no competing HTTP(S) tab is active."""
+    rejected = None
+    for target in targets:
+        if target.get("type") != "page":
+            continue
+        raw_url = target.get("url", "")
+        tab = urllib.parse.urlsplit(raw_url)
+        if tab.scheme not in ("http", "https") or not tab.hostname:
+            continue
+        err = ivanti_blocking_url_error(raw_url, portal_url_str)
+        if err is None:
+            return None
+        if rejected is None:
+            rejected = err
+    return rejected
+
+
+def safe_page_location(targets):
+    """Sanitized host/path of the active HTTP(S) tab, without query tokens."""
+    for target in targets:
+        if target.get("type") != "page":
+            continue
+        tab = urllib.parse.urlsplit(target.get("url", ""))
+        if tab.scheme not in ("http", "https") or not tab.hostname:
+            continue
+        raw = f"{tab.hostname.lower()}{tab.path or '/'}"
+        clean = "".join(ch for ch in raw if ch.isascii() and not ch.isspace())
+        if clean:
+            return clean[:120]
+    return None
+
+
 # Read-only check for loaded external MFA pages (no arguments, no secrets).
 OBSERVE_MFA_PAGE = """\
 function () {
@@ -657,6 +742,7 @@ class SignIn:
     def stop(self, *lines):
         for line in lines:
             note(line)
+        self.watching = None
         self.done = True
 
 
@@ -677,12 +763,22 @@ def _browser_attempt(
     )
     form = SignIn(devtools, url, *sign_in) if sign_in else None
     mfa_ready_since = None
+    last_location = None
     try:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             dsid = find_dsid(devtools, domain)
             if dsid:
                 return ("dsid", dsid)
+            try:
+                targets = devtools.call(
+                    "Target.getTargets", timeout=PAGE_TIMEOUT
+                ).get("targetInfos", [])
+            except Error:
+                targets = []
+            loc = safe_page_location(targets)
+            if loc:
+                last_location = loc
             if form:
                 form.step()
                 if headless and form.outcome in (
@@ -691,6 +787,13 @@ def _browser_attempt(
                     "fill_failed",
                 ):
                     return ("escalate", False, form.outcome)
+            if not (form and form.watching and not form.done):
+                err = detect_portal_rejection(targets, url)
+                if err:
+                    dsid = find_dsid(devtools, domain)
+                    if dsid:
+                        return ("dsid", dsid)
+                    raise Error(err)
             if headless:
                 ext = observe_external_targets(devtools, domain, allowed)
                 if ext == "error":
@@ -704,9 +807,12 @@ def _browser_attempt(
                 else:
                     mfa_ready_since = None
             time.sleep(POLL_INTERVAL)
+        suffix = f" (last page: {last_location})" if last_location else ""
         if headless:
-            return ("escalate", True, "headless sign-in timed out")
-        raise Error(f"no session from {domain} after {timeout}s; gave up")
+            return ("escalate", True, f"headless sign-in timed out{suffix}")
+        raise Error(
+            f"no session from {domain} after {timeout}s; gave up{suffix}"
+        )
     except BrowserClosed:
         if profile_in_use(profile, chrome.pid):
             raise Error(
