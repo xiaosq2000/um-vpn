@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 import pwd
+import random
 import select
 import shutil
 import signal
@@ -45,6 +46,8 @@ HEADLESS_TIMEOUT = 25  # seconds for a silent remembered-device attempt
 HEADLESS_MFA_GRACE = 2.5  # seconds on a loaded MFA page before GUI popup
 PAGE_TIMEOUT = 5  # seconds; a tab that is closing may never answer
 POLL_INTERVAL = 0.3  # seconds between DevTools login polls
+WAIT_RETRY_INTERVAL = 5.0  # base seconds between --wait portal retries
+WAIT_RETRY_JITTER = 2.0  # max random jitter added to --wait retries
 PROBE_TIMEOUT = 1.5  # shared seconds budget for status DNS RTT probes
 KEEPALIVE_INTERVAL = 60  # seconds; an idle tunnel dies at about 300
 DNS_PORT = 53
@@ -511,7 +514,7 @@ PORTAL_CAPACITY_ERRORS = {
 
 
 def ivanti_blocking_url_error(raw_url, portal_url_str):
-    """Static error for known Ivanti capacity redirects under /dana-na/."""
+    """Static (code, message) for Ivanti capacity redirects under /dana-na/."""
     portal = urllib.parse.urlsplit(portal_url_str)
     tab = urllib.parse.urlsplit(raw_url)
     portal_host = (portal.hostname or "").lower()
@@ -530,14 +533,15 @@ def ivanti_blocking_url_error(raw_url, portal_url_str):
         code = value.strip().lower()
         if code in PORTAL_CAPACITY_ERRORS:
             return (
+                code,
                 f"{portal_host} rejected login ({code}): "
-                f"{PORTAL_CAPACITY_ERRORS[code]}"
+                f"{PORTAL_CAPACITY_ERRORS[code]}",
             )
     return None
 
 
 def detect_portal_rejection(targets, portal_url_str):
-    """Return a capacity error only when no competing HTTP(S) tab is active."""
+    """Return (target_id, code, msg) only if no other HTTP(S) tab is active."""
     rejected = None
     for target in targets:
         if target.get("type") != "page":
@@ -550,8 +554,69 @@ def detect_portal_rejection(targets, portal_url_str):
         if err is None:
             return None
         if rejected is None:
-            rejected = err
+            rejected = (target.get("targetId", ""), err[0], err[1])
     return rejected
+
+
+def wait_retry_delay(base):
+    """Delay before the next --wait retry, with bounded jitter."""
+    if base <= 0:
+        return 0.0
+    max_jitter = min(base / 2.0, WAIT_RETRY_JITTER)
+    return base + random.uniform(0.0, max_jitter)
+
+
+def _with_tab_session(devtools, tab, fn):
+    """Run fn(session) on an attached tab, always detaching afterwards."""
+    try:
+        session = devtools.call(
+            "Target.attachToTarget",
+            timeout=PAGE_TIMEOUT,
+            targetId=tab,
+            flatten=True,
+        )["sessionId"]
+    except Error:
+        return None
+    try:
+        return fn(session)
+    except Error:
+        return None
+    finally:
+        try:
+            devtools.call(
+                "Target.detachFromTarget",
+                timeout=PAGE_TIMEOUT,
+                sessionId=session,
+            )
+        except (BrowserClosed, Error):
+            pass
+
+
+def _frame_loader_id(devtools, session):
+    tree = devtools.call(
+        "Page.getFrameTree", timeout=PAGE_TIMEOUT, session=session
+    )
+    return tree.get("frameTree", {}).get("frame", {}).get("loaderId")
+
+
+def tab_loader_id(devtools, tab):
+    """Current main-frame loaderId for tab, or None if unavailable."""
+    return _with_tab_session(
+        devtools, tab, lambda s: _frame_loader_id(devtools, s)
+    )
+
+
+def navigate_tab(devtools, tab, url):
+    """Navigate tab to url and return its pre-navigation loaderId."""
+
+    def go(session):
+        before = _frame_loader_id(devtools, session)
+        reply = devtools.call(
+            "Page.navigate", timeout=PAGE_TIMEOUT, session=session, url=url
+        )
+        return None if reply.get("errorText") else before
+
+    return _with_tab_session(devtools, tab, go)
 
 
 def safe_page_location(targets):
@@ -755,6 +820,7 @@ def _browser_attempt(
     *,
     headless=False,
     app_window=False,
+    wait=False,
 ):
     domain = (urllib.parse.urlsplit(url).hostname or "").lower()
     allowed = login_domain(domain)
@@ -764,6 +830,11 @@ def _browser_attempt(
     form = SignIn(devtools, url, *sign_in) if sign_in else None
     mfa_ready_since = None
     last_location = None
+    entered_sso = False
+    wait_retries = 0
+    retry_at = None
+    pending_nav = None
+    notified_slot = False
     try:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -787,13 +858,74 @@ def _browser_attempt(
                     "fill_failed",
                 ):
                     return ("escalate", False, form.outcome)
+            on_external = any(
+                t.get("type") == "page"
+                and urllib.parse.urlsplit(t.get("url", "")).scheme
+                in ("http", "https")
+                and (
+                    urllib.parse.urlsplit(t.get("url", "")).hostname or ""
+                ).lower()
+                not in ("", domain)
+                for t in targets
+            )
+            if (form and form.password is None) or on_external:
+                entered_sso = True
+                retry_at = None
+                pending_nav = None
+                if wait_retries > 0 and not notified_slot:
+                    notified_slot = True
+                    noun = "retry" if wait_retries == 1 else "retries"
+                    note(
+                        f"Portal slot opened after {wait_retries} {noun}; "
+                        "signing in..."
+                    )
             if not (form and form.watching and not form.done):
-                err = detect_portal_rejection(targets, url)
-                if err:
+                rej = detect_portal_rejection(targets, url)
+                if rej:
+                    tab_id, code, message = rej
                     dsid = find_dsid(devtools, domain)
                     if dsid:
                         return ("dsid", dsid)
-                    raise Error(err)
+                    if wait and code == "max-sessions" and not entered_sso:
+                        if pending_nav is not None:
+                            nav_tab, before_lid = pending_nav
+                            if (
+                                nav_tab == tab_id
+                                and tab_loader_id(devtools, nav_tab)
+                                == before_lid
+                            ):
+                                time.sleep(POLL_INTERVAL)
+                                continue
+                            pending_nav = None
+                        now = time.monotonic()
+                        if retry_at is None:
+                            delay = wait_retry_delay(WAIT_RETRY_INTERVAL)
+                            retry_at = now + delay
+                            deadline = max(deadline, now + delay + timeout)
+                            if wait_retries == 0:
+                                note(
+                                    "Portal full (max-sessions); retrying "
+                                    "every ~5s until a slot opens "
+                                    "(Ctrl-C to cancel)."
+                                )
+                            elif wait_retries % 5 == 0:
+                                note(
+                                    "Still waiting for a VPN slot "
+                                    f"({wait_retries} retries)..."
+                                )
+                        elif now >= retry_at:
+                            wait_retries += 1
+                            retry_at = None
+                            before_lid = navigate_tab(devtools, tab_id, url)
+                            pending_nav = (
+                                (tab_id, before_lid) if before_lid else None
+                            )
+                            deadline = time.monotonic() + timeout
+                        time.sleep(POLL_INTERVAL)
+                        continue
+                    raise Error(message)
+                retry_at = None
+                pending_nav = None
             if headless:
                 ext = observe_external_targets(devtools, domain, allowed)
                 if ext == "error":
@@ -824,7 +956,9 @@ def _browser_attempt(
         close_chrome(chrome, devtools)
 
 
-def browser_login(browser, profile, url, timeout=LOGIN_TIMEOUT, sign_in=None):
+def browser_login(
+    browser, profile, url, timeout=LOGIN_TIMEOUT, sign_in=None, *, wait=False
+):
     """Open the portal in Chrome and return the DSID once the user is in.
 
     sign_in, a stored (ID, password), goes into the UMPASS form. When both a
@@ -841,6 +975,7 @@ def browser_login(browser, profile, url, timeout=LOGIN_TIMEOUT, sign_in=None):
             min(timeout, HEADLESS_TIMEOUT),
             sign_in=sign_in,
             headless=True,
+            wait=wait,
         )
         if kind == "dsid":
             return payload
@@ -859,6 +994,7 @@ def browser_login(browser, profile, url, timeout=LOGIN_TIMEOUT, sign_in=None):
         sign_in=sign_in,
         headless=False,
         app_window=app_window,
+        wait=wait,
     )
     return dsid
 
@@ -1136,7 +1272,7 @@ def cmd_status():
     print(f"{base} ({rtt} ms)" if kind == "ok" else base)
 
 
-def cmd_on():
+def cmd_on(wait=False):
     if connection_state() is not None:
         cmd_status()
         return
@@ -1162,7 +1298,9 @@ def cmd_on():
             "Duo."
         )
         note("The window closes by itself once you are in.")
-    dsid = browser_login(browser, profile_dir(), url, sign_in=sign_in)
+    dsid = browser_login(
+        browser, profile_dir(), url, sign_in=sign_in, wait=wait
+    )
     connect(dsid, url)
     start_keepalive()
     cmd_status()
@@ -1264,7 +1402,14 @@ def main(argv=None):
         "UM_VPN_PROXY (optional proxy for Duo while keeping portal direct).",
     )
     commands = parser.add_subparsers(dest="command", metavar="command")
-    commands.add_parser("on", help="sign in through Chrome and connect")
+    on_parser = commands.add_parser(
+        "on", help="sign in through Chrome and connect"
+    )
+    on_parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="keep retrying while the portal reports max-sessions",
+    )
     commands.add_parser("off", help="disconnect, ending the portal session")
     commands.add_parser("status", help="show whether the tunnel is up")
     commands.add_parser(
@@ -1283,7 +1428,10 @@ def main(argv=None):
         parser.print_help()
         return 0
     try:
-        COMMANDS[args.command]()
+        if args.command == "on":
+            cmd_on(wait=args.wait)
+        else:
+            COMMANDS[args.command]()
     except Error as e:
         note(f"um-vpn: {e}")
         return 1

@@ -50,7 +50,7 @@ pixi global install --git https://github.com/xiaosq2000/um-vpn
 | Command           | Effect                                                                         |
 | ----------------- | ------------------------------------------------------------------------------ |
 | `um-vpn`          | Show help                                                                      |
-| `um-vpn on`       | Sign in through Chrome and connect                                             |
+| `um-vpn on`       | Sign in through Chrome and connect (`--wait` retries `max-sessions`)           |
 | `um-vpn off`      | Disconnect, which also ends your portal session                                |
 | `um-vpn status`   | Show whether the tunnel is up, and its address                                 |
 | `um-vpn remember` | Store your UMPASS ID and password in the login keyring                         |

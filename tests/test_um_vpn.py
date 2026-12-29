@@ -332,6 +332,11 @@ class UmpassHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         server = self.server
+        if self.path == "/favicon.ico":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         host = self.headers["Host"].partition(":")[0]
         if host == server.duo_host:
             server.duo_hits += 1
@@ -345,15 +350,35 @@ class UmpassHandler(http.server.BaseHTTPRequestHandler):
         elif host != server.portal_host:
             server.form_served.set()
             self.send(SIGN_IN_PAGE.replace("ERROR", server.error_on_load))
+        elif server.signed_in:
+            if server.post_login_redirect is not None:
+                if self.path == server.post_login_redirect:
+                    self.send("<!doctype html><title>UM SSL VPN</title>")
+                else:
+                    server.portal_root_hits += 1
+                    self.redirect(
+                        server.portal_host, server.post_login_redirect
+                    )
+            else:
+                cookie = f"DSID={server.dsid}; Path=/; HttpOnly"
+                self.send("<!doctype html><title>portal</title>", cookie)
         elif server.redirect_path is not None:
             if self.path == server.redirect_path:
                 self.send("<!doctype html><title>UM SSL VPN</title>")
             else:
+                server.portal_root_hits += 1
                 self.redirect(server.portal_host, server.redirect_path)
-        elif server.signed_in:
-            cookie = f"DSID={server.dsid}; Path=/; HttpOnly"
-            self.send("<!doctype html><title>portal</title>", cookie)
+        elif "p=max%2Dsessions" in self.path:
+            self.send("<!doctype html><title>UM SSL VPN</title>")
+        elif server.max_sessions_failures > 0:
+            server.portal_root_hits += 1
+            server.max_sessions_failures -= 1
+            self.redirect(
+                server.portal_host,
+                "/dana-na/auth/url_default/welcome.cgi?p=max%2Dsessions",
+            )
         else:
+            server.portal_root_hits += 1
             self.redirect(server.sign_in_host, "/adfs/ls/")
 
     def do_POST(self):
@@ -414,6 +439,9 @@ def umpass():
     server.duo_hits = 0
     server.error_on_load = ""
     server.redirect_path = None
+    server.max_sessions_failures = 0
+    server.post_login_redirect = None
+    server.portal_root_hits = 0
     server.posts = []
     server.form_served = threading.Event()
     server.url = f"http://{server.portal_host}:{server.server_port}/"
@@ -816,13 +844,22 @@ def nm(tmp_path, monkeypatch):
     return fake
 
 
+class LoginCalls(list):
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+
+
 @pytest.fixture
 def login(monkeypatch):
     """Stands in for the browser login; records each (url, sign_in)."""
-    calls = []
+    calls = LoginCalls()
 
-    def fake_login(browser, profile, url, timeout=None, sign_in=None):
+    def fake_login(
+        browser, profile, url, timeout=None, sign_in=None, *, wait=False
+    ):
         calls.append((url, sign_in))
+        calls.waits.append(wait)
         return "fake-dsid"
 
     monkeypatch.setattr(um_vpn, "browser_login", fake_login)
@@ -1146,21 +1183,31 @@ def test_portal_url_rejection_and_safe_location_helpers():
     portal = "https://sslvpn.um.edu.mo/"
 
     def tab(url):
-        return [{"type": "page", "url": url}]
+        return [{"type": "page", "targetId": "t1", "url": url}]
 
-    assert "max-sessions" in um_vpn.detect_portal_rejection(
+    rej = um_vpn.detect_portal_rejection(
         tab(
             "https://sslvpn.um.edu.mo/dana-na/auth/url_default/"
             "welcome.cgi?p=max%2Dsessions"
         ),
         portal,
     )
-    assert "license-limit" in um_vpn.detect_portal_rejection(
+    assert (
+        rej is not None
+        and rej[1] == "max-sessions"
+        and "max-sessions" in rej[2]
+    )
+    rej_lic = um_vpn.detect_portal_rejection(
         tab(
             "https://sslvpn.um.edu.mo:443/dana-na/auth/"
             "welcome.cgi?x=1&p=license%2Dlimit#top"
         ),
         portal,
+    )
+    assert (
+        rej_lic is not None
+        and rej_lic[1] == "license-limit"
+        and "license-limit" in rej_lic[2]
     )
     for ignored in (
         "https://sslvpn.um.edu.mo/dana-na/auth/welcome.cgi?p=user%2Dconfirm",
@@ -1176,6 +1223,7 @@ def test_portal_url_rejection_and_safe_location_helpers():
     competing = [
         {
             "type": "page",
+            "targetId": "t1",
             "url": (
                 "https://sslvpn.um.edu.mo/dana-na/auth/"
                 "welcome.cgi?p=max%2Dsessions"
@@ -1183,12 +1231,17 @@ def test_portal_url_rejection_and_safe_location_helpers():
         },
         {
             "type": "page",
+            "targetId": "t2",
             "url": "https://websso1.um.edu.mo/adfs/ls/?SAMLRequest=secret",
         },
     ]
     assert um_vpn.detect_portal_rejection(competing, portal) is None
     assert um_vpn.detect_portal_rejection(
-        [{"type": "page", "url": "about:blank"}, competing[0]], portal
+        [
+            {"type": "page", "targetId": "t0", "url": "about:blank"},
+            competing[0],
+        ],
+        portal,
     )
     assert (
         um_vpn.safe_page_location(
@@ -1196,6 +1249,91 @@ def test_portal_url_rejection_and_safe_location_helpers():
         )
         == "websso1.um.edu.mo/adfs/ls/"
     )
+
+
+def test_on_wait_flag_and_retry_delay_bounds(nm, login):
+    assert um_vpn.main(["on", "--wait"]) == 0
+    assert login.waits == [True]
+    nm.set(active=False)
+    assert um_vpn.main(["on"]) == 0
+    assert login.waits == [True, False]
+    for _ in range(32):
+        delay = um_vpn.wait_retry_delay(um_vpn.WAIT_RETRY_INTERVAL)
+        assert 5.0 <= delay <= 7.0
+        fast = um_vpn.wait_retry_delay(0.05)
+        assert 0.05 <= fast <= 0.075
+    assert um_vpn.wait_retry_delay(0.0) == 0.0
+
+
+def test_portal_max_sessions_wait_retries_in_single_chrome(
+    umpass, headless_chrome, tmp_path, monkeypatch
+):
+    umpass.max_sessions_failures = 2
+    monkeypatch.setattr(um_vpn, "WAIT_RETRY_INTERVAL", 0.05)
+    profile = tmp_path / "profile"
+    (profile / "Default").mkdir(parents=True)
+    (profile / "Default" / "Cookies").write_bytes(b"remembered")
+    log = tmp_path / "argv.log"
+    recorder = tmp_path / "chrome-recorder"
+    recorder.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
+        f'exec {shlex.quote(headless_chrome)} "$@"\n'
+    )
+    recorder.chmod(0o755)
+    dsid = um_vpn.browser_login(
+        str(recorder),
+        profile,
+        umpass.url,
+        20,
+        ("s1234567", umpass.password),
+        wait=True,
+    )
+    assert dsid == umpass.dsid
+    assert umpass.max_sessions_failures == 0
+    assert umpass.portal_root_hits >= 3
+    assert umpass.posts == [umpass.account]
+    assert len(log.read_text().splitlines()) == 1
+    assert chrome_left_running(tmp_path) == []
+
+
+def test_portal_wait_does_not_retry_non_retryable_or_post_sso(
+    umpass, headless_chrome, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(um_vpn, "WAIT_RETRY_INTERVAL", 0.05)
+    profile = tmp_path / "profile"
+    (profile / "Default").mkdir(parents=True)
+    (profile / "Default" / "Cookies").write_bytes(b"remembered")
+
+    umpass.redirect_path = (
+        "/dana-na/auth/url_default/welcome.cgi?p=max%2Duser%2Dsessions"
+    )
+    with pytest.raises(um_vpn.Error, match="max-user-sessions"):
+        um_vpn.browser_login(
+            headless_chrome,
+            profile,
+            umpass.url,
+            15,
+            ("s1234567", umpass.password),
+            wait=True,
+        )
+    assert umpass.portal_root_hits == 1
+
+    umpass.redirect_path = None
+    umpass.post_login_redirect = (
+        "/dana-na/auth/url_default/welcome.cgi?p=max%2Dsessions"
+    )
+    with pytest.raises(um_vpn.Error, match="max-sessions"):
+        um_vpn.browser_login(
+            headless_chrome,
+            profile,
+            umpass.url,
+            15,
+            ("s1234567", umpass.password),
+            wait=True,
+        )
+    assert len(umpass.posts) == 1
+    assert chrome_left_running(tmp_path) == []
 
 
 def test_portal_max_sessions_fails_fast_without_gui_or_clearing_keyring(
